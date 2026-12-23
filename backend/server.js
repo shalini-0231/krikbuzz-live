@@ -1,82 +1,52 @@
-require('dotenv').config();
-
 const http = require('http');
-const express = require('express');
-const cors = require('cors');
-const { WebSocketServer } = require('ws');
+const config = require('./src/config/env');
+const { connectDB, disconnectDB } = require('./src/config/db');
+const { createApp } = require('./src/app');
+const { wsHub } = require('./src/services/wsHub');
+const { seedAll } = require('./src/services/seed');
+const { matchEngine } = require('./src/services/matchEngine');
+const { getConfiguredProvider } = require('./src/services/aiService');
 
-const app = express();
-const PORT = process.env.PORT || 5000;
+async function start() {
+  await connectDB(config.mongoUri);
+  console.log(`MongoDB connected: ${config.mongoUri}`);
 
-app.use(cors());
-app.use(express.json());
+  await seedAll();
+  console.log(`Seeded demo match ('demo') and admin (${config.adminEmail})`);
 
-app.get('/api/health', (req, res) => {
-  res.json({ status: 'ok' });
-});
+  await wsHub.initRedisIfConfigured();
 
-// 404 handler for unmatched routes
-app.use((req, res) => {
-  res.status(404).json({ error: 'Not found' });
-});
+  const app = createApp();
+  const server = http.createServer(app);
+  wsHub.attach(server);
 
-// Basic Express error handler
-app.use((err, req, res, next) => {
-  console.error('HTTP error:', err);
-  if (res.headersSent) {
-    return next(err);
-  }
-  const status = err.status || err.statusCode || 500;
-  res.status(status).json({ error: err.message || 'Internal server error' });
-});
-
-const server = http.createServer(app);
-
-// Standard WebSocket server at /ws (replay/live event streaming not yet implemented)
-const wss = new WebSocketServer({ server, path: '/ws' });
-
-wss.on('connection', (ws, req) => {
-  let matchId = null;
-  let since = null;
-
-  try {
-    const requestUrl = new URL(
-      req.url || '/ws',
-      `http://${req.headers.host || 'localhost'}`
-    );
-    matchId = requestUrl.searchParams.get('matchId');
-    since = requestUrl.searchParams.get('since');
-  } catch (err) {
-    console.error('Failed to parse WebSocket URL query parameters:', err);
-    ws.close(1008, 'Invalid request URL');
-    return;
-  }
-
-  ws.matchId = matchId;
-  ws.since = since;
-
-  console.log('WebSocket client connected', { matchId, since });
-
-  ws.on('error', (err) => {
-    console.error('WebSocket client error:', err);
+  server.on('error', (err) => {
+    console.error('HTTP server error:', err);
   });
 
-  ws.on('close', () => {
-    console.log('WebSocket client disconnected', { matchId });
+  server.listen(config.port, () => {
+    console.log(`Krikbuzz Live backend listening on http://localhost:${config.port}`);
+    console.log(`Health check: http://localhost:${config.port}/api/health`);
+    console.log(`WebSocket endpoint: ws://localhost:${config.port}/ws?matchId=demo&since=0`);
+    console.log(`AI provider: ${getConfiguredProvider() || 'grounded-engine (no API key set)'}`);
+    matchEngine.startSimulator('demo');
   });
-});
 
-wss.on('error', (err) => {
-  console.error('WebSocket server error:', err);
-});
+  const shutdown = async (signal) => {
+    console.log(`\nReceived ${signal}, shutting down gracefully...`);
+    matchEngine.stopAll();
+    await wsHub.close();
+    server.close(async () => {
+      await disconnectDB();
+      process.exit(0);
+    });
+  };
 
-server.on('error', (err) => {
-  console.error('HTTP server error:', err);
-});
+  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+}
 
-server.listen(PORT, () => {
-  console.log(`Server listening on http://localhost:${PORT}`);
-  console.log(`Health check: http://localhost:${PORT}/api/health`);
-  console.log(`WebSocket endpoint: ws://localhost:${PORT}/ws`);
+start().catch((err) => {
+  console.error('Failed to start Krikbuzz Live server:', err);
+  process.exit(1);
 });
-
