@@ -1,156 +1,426 @@
-# Krikbuzz Live — Architecture
+# 🏏 Krikbuzz Live – System Architecture
 
-This document covers the system design, real-time replay protocol, MongoDB data model, and engineering trade-offs behind Krikbuzz Live.
+## 1. System Overview
 
-## 1. System Diagram
+Krikbuzz Live is a real-time cricket match centre designed to provide live match updates, ball-by-ball commentary, fan predictions, leaderboard rankings, interactive chat, and AI-powered match assistance.
+
+The application follows a layered client-server architecture consisting of five major layers:
+
+1. Presentation Layer
+2. Application Layer
+3. Real-Time Communication Layer
+4. AI Services Layer
+5. Data Layer
+
+The frontend communicates with the backend through REST APIs and WebSocket connections. MongoDB provides persistent data storage, while the AI service handles intelligent match-related operations.
+
+---
+
+## 2. System Architecture Diagram
 
 ```mermaid
 flowchart TB
-  subgraph Client["React + Vite PWA (Mobile-First)"]
-    UI["Scoreboard / Ball Feed / Scorecard / Predict / Chat / Ask AI"]
-    Hook["useMatchLive (ws + exponential backoff + localStorage cache)"]
-    SW["Service Worker (sw.js — offline shell & /api/matches cache)"]
-  end
 
-  subgraph Server["Node.js + Express 5 Backend"]
-    REST["REST API (/api/auth, /api/matches)"]
-    Engine["MatchEngine (mutex + atomic seq + looping demo simulator)"]
-    WSHub["WsHub (native ws at /ws, replay buffer, heartbeat)"]
-    AI["AIService (Gemini/Groq/OpenRouter/OpenAI + Grounded Guardrails)"]
-    RL["Sliding-Window Rate Limiter (5 msgs / 10s)"]
-  end
+    subgraph CLIENT["1. PRESENTATION LAYER"]
+        FAN["Fan"]
+        ADMIN["Admin"]
+        UI["React 19 + Vite Frontend"]
+        FAN --> UI
+        ADMIN --> UI
+    end
 
-  DB[("MongoDB")]
-  Redis[("Redis Pub/Sub (Optional G1)")]
+    subgraph SERVER["2. APPLICATION LAYER"]
+        API["Express REST API"]
+        AUTH["Authentication & RBAC"]
+        MATCH["Match & Scoring Service"]
+        PRED["Prediction & Leaderboard"]
+        CHAT["Fan Chat & Moderation"]
+        SIM["Ball Simulator"]
+    end
 
-  UI --> Hook
-  Hook -- "HTTP /api/*" --> REST
-  Hook <-- "WS /ws?matchId=demo&since=seq" --> WSHub
-  SW -. "offline fallback" .-> UI
+    subgraph REALTIME["3. REAL-TIME COMMUNICATION LAYER"]
+        WS["WebSocket Hub"]
+        REPLAY["Sequence-Based Replay"]
+        REDIS["Redis Pub/Sub (Optional)"]
+    end
 
-  REST --> RL
-  REST --> AI
-  REST --> DB
-  REST --> Engine
-  Engine --> DB
-  Engine --> WSHub
-  Engine -. "non-blocking async" .-> AI
-  WSHub <--> Redis
+    subgraph AI["4. AI SERVICES LAYER"]
+        AIS["AI Service"]
+        COMMENT["AI Commentary"]
+        ASK["Ask the Match"]
+        SUMMARY["Innings Summary"]
+        MOD["AI Moderation"]
+    end
+
+    subgraph DATA["5. DATA LAYER"]
+        DB[("MongoDB Database")]
+        USER["User"]
+        MATCHDB["Match"]
+        BALL["Ball"]
+        PREDDB["Prediction"]
+        CHATDB["ChatMessage"]
+    end
+
+    UI -->|"HTTP Requests"| API
+    UI <-->|"WebSocket Events"| WS
+
+    API --> AUTH
+    API --> MATCH
+    API --> PRED
+    API --> CHAT
+
+    SIM --> MATCH
+
+    AUTH --> DB
+    MATCH --> DB
+    PRED --> DB
+    CHAT --> DB
+
+    MATCH -->|"New Delivery"| WS
+    WS --> REPLAY
+    WS <-->|"Cross-Instance Events"| REDIS
+
+    MATCH --> AIS
+    CHAT --> AIS
+
+    AIS --> COMMENT
+    AIS --> ASK
+    AIS --> SUMMARY
+    AIS --> MOD
+
+    DB --- USER
+    DB --- MATCHDB
+    DB --- BALL
+    DB --- PREDDB
+    DB --- CHATDB
 ```
 
-## 2. Reconnect Replay Flow (Zero Gaps, Zero Duplicates)
+---
 
-Every delivery receives a strictly monotonically increasing integer `seq` via atomic MongoDB `$inc: { lastSeq: 1 }`. When the `demo` match finishes a game and loops to a new cycle, `currentCycle` increments while **`seq` never resets backwards**, so reconnecting clients with an older `since` parameter always replay cleanly.
+## 3. Technology Stack
 
-```mermaid
-sequenceDiagram
-  participant C as WebSocket Client
-  participant W as WsHub (/ws)
-  participant DB as MongoDB (balls)
-  participant E as MatchEngine
+| Layer | Technology | Purpose |
+|---|---|---|
+| Frontend | React 19 | User interface |
+| Build Tool | Vite 8 | Frontend development and build |
+| Styling | CSS | Responsive interface |
+| Backend | Node.js | Server-side runtime |
+| API Framework | Express.js | REST API development |
+| Database | MongoDB | Persistent data storage |
+| ODM | Mongoose | Database modelling |
+| Real-Time Communication | WebSocket (`ws`) | Live match updates |
+| Authentication | JWT | User authentication |
+| Password Security | bcryptjs | Password hashing |
+| AI Integration | Gemini, Groq, OpenRouter, OpenAI | AI-powered features |
+| Messaging | Redis Pub/Sub (optional) | Cross-instance event distribution |
+| Testing | Node.js Test Runner | Automated testing |
 
-  C->>W: Connect /ws?matchId=demo&since=10
-  Note over W: Register socket in room with replayState.active = true
-  W->>DB: find({ matchId: "demo", seq: { $gt: 10 } }).sort({ seq: 1 })
-  E->>W: broadcast(ball seq=13) (arrives mid-query!)
-  Note over W: Pushed to client.replayState.ballBuffer (not sent early)
-  DB-->>W: [ball 11, ball 12]
-  W->>C: Send ball 11 (replay: true)
-  W->>C: Send ball 12 (replay: true)
-  Note over W: Drain ballBuffer sorted ascending; skip seq <= lastSentSeq (12)
-  W->>C: Send ball 13
-  Note over W: Flip replayState.active = false (direct live delivery)
-  E->>W: broadcast(ball seq=14)
-  W->>C: Send ball 14
-```
+---
 
-## 3. Data Model (MongoDB / Mongoose)
+## 4. Architecture Components
 
-```mermaid
-erDiagram
-  USER ||--o{ PREDICTION : submits
-  USER ||--o{ CHAT_MESSAGE : sends
-  MATCH ||--o{ BALL : contains
-  MATCH ||--o{ PREDICTION : scopes
-  MATCH ||--o{ CHAT_MESSAGE : hosts
+### 4.1 Presentation Layer
 
-  USER {
-    ObjectId _id PK
-    string email UK
-    string passwordHash
-    string name
-    string role "fan | admin"
-  }
+The presentation layer is developed using React 19 and Vite.
 
-  MATCH {
-    string matchId UK "e.g. demo"
-    string status "live | innings_break | completed"
-    number currentCycle "increments on loop"
-    number currentInnings "1 | 2"
-    number lastSeq "monotonic counter"
-    number target "innings 2 target"
-    array inningsSummaries "G2 3-highlight summaries"
-  }
+It provides the interface through which fans and administrators interact with the application.
 
-  BALL {
-    string matchId FK
-    number cycle
-    number seq "unique per matchId"
-    number innings "1 | 2"
-    number over "1-indexed"
-    boolean legalBall "excludes wide/noball"
-    number totalRuns
-    boolean isWicket
-    string commentary
-    string commentarySource
-  }
+**Responsibilities:**
+- Display live cricket scores and match information.
+- Show ball-by-ball updates.
+- Allow fans to submit over predictions.
+- Display leaderboard rankings.
+- Provide match-based fan chat.
+- Allow users to ask questions through the AI match assistant.
+- Display AI-generated commentary.
+- Support mobile and desktop layouts.
+- Provide offline scorecard access and wicket notifications.
 
-  PREDICTION {
-    string matchId FK
-    number cycle
-    ObjectId userId FK
-    number innings "1 | 2"
-    number over "1-indexed"
-    string bucket "0-5 | 6-10 | 11+"
-    boolean scored
-    number actualRuns
-    number points "10 | 3 | 0"
-  }
+### 4.2 Application Layer
 
-  CHAT_MESSAGE {
-    string matchId FK
-    ObjectId userId FK
-    string userName
-    string userRole
-    string text "max 300 chars"
-    date createdAt
-  }
-```
+The application layer is developed using Node.js and Express.js.
 
-### Critical Indexes
-- `User`: `{ email: 1 }` unique — prevents duplicate accounts.
-- `Match`: `{ matchId: 1 }` unique — atomic `findOneAndUpdate({ matchId }, { $inc: { lastSeq: 1 } })` guarantees race-free sequence allocation.
-- `Ball`: `{ matchId: 1, seq: 1 }` unique — fast ordered replay (`since=<seq>`); `{ matchId: 1, cycle: 1, innings: 1, seq: 1 }` — fast active-cycle scorecard aggregation.
-- `Prediction`: `{ matchId: 1, cycle: 1, userId: 1, innings: 1, over: 1 }` unique — enforces **one prediction per fan per over** at the database layer (returns HTTP `409` on collision).
-- `ChatMessage`: `{ matchId: 1, createdAt: -1 }` — fetches recent match chat quickly.
+It manages the application's business logic and processes requests from the frontend.
 
-## 4. Key Engineering Trade-Offs
+**Main modules:**
 
-| Decision | Chosen Approach | Alternative Considered | Rationale |
-|---|---|---|---|
-| **WebSocket transport** | Native `ws` at `/ws` | Socket.IO | Exact match for the required `/ws?matchId=<id>&since=<seq>` contract, minimal framing overhead, and fast fan-out (`max=22ms` across 50 clients). |
-| **Demo match looping** | Increment `currentCycle`; keep `lastSeq` strictly monotonic | Delete balls & reset `seq` to `1` | Deleting balls breaks reconnecting clients holding `since=40`. Separating `cycle` (scoreboard scope) from `seq` (global stream cursor) preserves both clean match restarts and strict monotonic replay. |
-| **AI commentary latency** | Broadcast ball immediately with grounded template; upgrade commentary asynchronously (`type: "commentary"`) | Await LLM before broadcasting ball | An LLM call (300ms–3s) would violate the `< 1s` realtime SLA. Async enhancement guarantees instant live scores while still delivering LLM commentary when a key is configured. |
-| **AI hallucination protection** | 3-layer guardrail: out-of-scope refusal filter + JSON-only facts prompt + numeric verifier + deterministic fallback | Free-form LLM prompt | Prevents invented player stats, ball speeds, or future predictions. If any number in an LLM reply is absent from the stored `MatchFacts` JSON, the reply is discarded cleanly. |
-| **Chat moderation & rate limit ordering** | Run moderation (`422`) before consuming the `5/10s` delivery quota (`429`) | Consume quota before moderation | Keeps abusive/blocked attempts from falsely burning a user's valid message quota during contract checks and interactive use. For high-cost public traffic, an outer IP burst limiter should sit in front of any LLM moderation call. |
-| **Multi-instance scaling (G1)** | Optional Redis pub/sub (`krikbuzz:events`) with `origin` echo suppression | Sticky single process only | Keeps local dev zero-dependency while enabling horizontal fan-out across 2+ Node processes by setting `REDIS_URL`. |
-| **Rate limiter & leaderboard storage** | In-process `Map` limiter + MongoDB `$group` leaderboard | Redis sorted sets | Simple and exact for single-instance/demo scale; documented swap-in path for Redis at 100k+ fans. |
-| **Wicket notifications (Bonus)** | Browser `Notification` API triggered on live wicket events | Server Web Push (VAPID) | Works with zero push-server secrets or third-party relays while the tab is open; trade-off is no background OS notification when the tab is completely closed. |
+**Authentication and Role Management**
+- Handles user registration and login.
+- Uses JWT for authentication.
+- Supports fan and admin roles.
+- Enforces role-based permissions on the backend.
 
-## 5. What Breaks First at 100,000 Fans
+**Match and Scoring Service**
+- Manages match information.
+- Processes cricket deliveries.
+- Calculates runs, wickets, overs, and run rate.
+- Maintains delivery sequence numbers.
+- Stores ball-by-ball records.
 
-1. **Single-node WebSocket sockets & event loop (~10k–30k connections/node):** Deploy multiple gateway nodes behind an L4/L7 load balancer connected via **Redis pub/sub** (already supported via `REDIS_URL`) or a dedicated Go/Rust/edge WebSocket tier.
-2. **Reconnect replay storm on MongoDB:** If 50k fans drop and reconnect at once, 50k simultaneous `Ball.find` queries hit the primary DB. Add a Redis/in-memory ring buffer of the last 200 balls per match plus read replicas and jittered exponential backoff (already on the client).
-3. **Per-process chat rate limiter:** Swap the in-memory `Map` for Redis sorted sets (`ZREMRANGEBYSCORE` / `ZCARD` / `ZADD`) so `5 msgs / 10s` is enforced globally across instances.
-4. **Leaderboard aggregation on read:** Replace `$group` over `predictions` with an incremental Redis sorted set (`ZINCRBY`) updated once when each over finishes.
-5. **Fan-out CPU overhead:** Pre-serialize each event payload once per room (already done in `wsHub.broadcastLocal`), and shard rooms horizontally.
+**Prediction and Leaderboard Service**
+- Accepts predictions for the next over.
+- Supports three prediction buckets: 0–5, 6–10, and 11+.
+- Locks predictions when the target over starts.
+- Calculates points based on prediction accuracy.
+- Updates leaderboard rankings.
+
+**Fan Chat Service**
+- Handles match-based chat messages.
+- Applies message rate limits.
+- Validates and moderates messages before accepting them.
+
+**Ball Simulator**
+- Generates deliveries for the demo match.
+- Updates the match score.
+- Stores delivery information.
+- Triggers real-time events.
+
+### 4.3 Real-Time Communication Layer
+
+The real-time layer uses the native Node.js WebSocket library (`ws`).
+
+It allows connected users to receive match updates without repeatedly refreshing the page.
+
+**Responsibilities:**
+- Establish WebSocket connections.
+- Maintain match-specific connections.
+- Broadcast new ball events to connected users.
+- Deliver events using increasing sequence numbers.
+- Support reconnection and missed-delivery replay.
+- Prevent duplicate delivery processing.
+- Support optional Redis Pub/Sub for communication between multiple backend instances.
+
+**Reconnection Workflow:**
+
+1. The frontend tracks the last received delivery sequence number.
+2. When disconnected, the client reconnects using the `since` parameter.
+3. The backend retrieves deliveries after that sequence number.
+4. Missed deliveries are sent in the correct order.
+5. The client resumes receiving live updates.
+
+This approach helps maintain continuity even when a fan temporarily loses the connection.
+
+### 4.4 AI Services Layer
+
+The AI service integrates configurable LLM providers to support intelligent cricket-related features.
+
+**AI Commentary**
+- Generates short commentary for each delivery.
+- Uses actual delivery information as input.
+- Provides a deterministic fallback when an external AI provider is unavailable.
+- Keeps AI processing separate from the critical live-update path.
+
+**Ask the Match**
+- Accepts natural-language questions from users.
+- Retrieves relevant stored match information.
+- Generates answers grounded in available match facts.
+- Refuses questions that cannot be answered from the available data.
+
+**AI Chat Moderation**
+- Checks messages for inappropriate content.
+- Identifies abusive language, harassment, threats, and spam.
+- Rejects messages that violate moderation rules.
+
+**Innings Summary**
+- Generates a summary of completed innings.
+- Identifies important match highlights.
+- Uses recorded innings information.
+
+**Supported AI Providers:**
+- Google Gemini
+- Groq
+- OpenRouter
+- OpenAI
+
+The application can use deterministic fallback responses when an external AI provider or API key is unavailable.
+
+### 4.5 Data Layer
+
+MongoDB is used for persistent data storage, with Mongoose for schema modelling.
+
+The main collections are:
+
+- User
+- Match
+- Ball
+- Prediction
+- ChatMessage
+
+These collections store application information and support match history, user activity, and prediction scoring.
+
+---
+
+## 5. Database Design
+
+### 5.1 User Collection
+
+Stores registered user information.
+
+| Field | Description |
+|---|---|
+| `_id` | Unique user ID |
+| `name` | User name |
+| `email` | User email |
+| `password` | Hashed password |
+| `role` | Fan or admin |
+
+### 5.2 Match Collection
+
+Stores match details and current score information.
+
+| Field | Description |
+|---|---|
+| `_id` | Match ID |
+| `teams` | Participating teams |
+| `format` | Match format |
+| `status` | Current match status |
+| `scorecard` | Current score information |
+| `lastSeq` | Latest delivery sequence number |
+
+### 5.3 Ball Collection
+
+Stores individual delivery records.
+
+| Field | Description |
+|---|---|
+| `_id` | Unique delivery ID |
+| `matchId` | Associated match |
+| `seq` | Delivery sequence number |
+| `innings` | Innings number |
+| `over` | Over number |
+| `runs` | Runs scored |
+| `wicket` | Wicket information |
+| `extras` | Extra runs and type |
+| `timestamp` | Delivery timestamp |
+
+### 5.4 Prediction Collection
+
+Stores fan predictions and their scores.
+
+| Field | Description |
+|---|---|
+| `_id` | Prediction ID |
+| `userId` | Associated user |
+| `matchId` | Associated match |
+| `innings` | Innings number |
+| `over` | Target over |
+| `bucket` | Predicted run range |
+| `points` | Earned prediction points |
+
+### 5.5 ChatMessage Collection
+
+Stores fan chat messages.
+
+| Field | Description |
+|---|---|
+| `_id` | Message ID |
+| `userId` | Sender ID |
+| `matchId` | Associated match |
+| `text` | Message content |
+| `timestamp` | Message creation time |
+
+*Note: These tables represent the logical data model. Refer to the actual Mongoose schemas for exact field names and data types.*
+
+---
+
+## 6. Important System Workflows
+
+### 6.1 Live Match Update Workflow
+
+1. The ball simulator generates a cricket delivery.
+2. The backend processes the delivery.
+3. The delivery is stored in MongoDB.
+4. The match score and sequence number are updated.
+5. The WebSocket hub broadcasts the delivery.
+6. Connected frontend clients receive the update.
+7. The scoreboard and ball-by-ball feed are refreshed.
+
+### 6.2 Prediction Workflow
+
+1. A fan selects a predicted run bucket for the next over.
+2. The backend validates the prediction.
+3. The prediction is saved in MongoDB.
+4. Predictions are locked when the target over begins.
+5. After the over completes, the prediction is evaluated.
+6. Points are awarded based on the result.
+7. The leaderboard is updated.
+
+**Prediction scoring:**
+
+| Result | Points |
+|---|---:|
+| Exact prediction | 10 |
+| Adjacent prediction | 3 |
+| Incorrect prediction | 0 |
+
+### 6.3 Fan Chat Workflow
+
+1. A fan submits a chat message.
+2. The backend checks message validity.
+3. Rate limiting is applied.
+4. AI moderation checks for inappropriate content.
+5. Valid messages are stored in MongoDB.
+6. Accepted messages are made available to the match chat.
+
+### 6.4 Ask the Match Workflow
+
+1. The user submits a question.
+2. The backend receives the question.
+3. Relevant match facts are retrieved from stored data.
+4. The AI service generates a response using the available facts.
+5. The answer is checked against the available information.
+6. The response is returned to the frontend.
+
+---
+
+## 7. Design Decisions and Trade-offs
+
+| Design Decision | Reason | Trade-off |
+|---|---|---|
+| React frontend | Component-based and reusable UI | Requires frontend state management |
+| Express REST API | Simple and structured API development | Requires separate real-time communication |
+| WebSocket communication | Supports low-latency live updates | Requires connection and reconnection handling |
+| MongoDB | Flexible document-based data model | Requires careful indexing and data consistency |
+| Sequence-based replay | Recovers missed ball updates | Requires reliable sequence management |
+| Native `ws` library | Provides standard WebSocket support | Requires custom connection management |
+| Redis Pub/Sub (optional) | Enables cross-instance event distribution | Adds infrastructure complexity |
+| JWT authentication | Stateless authentication mechanism | Requires secure token handling |
+| AI fallback responses | Maintains core functionality without an external AI provider | Less flexible than LLM-generated responses |
+| Server-side RBAC | Protects administrative operations | Requires authorization checks on protected routes |
+
+---
+
+## 8. Security and Reliability
+
+The application includes several mechanisms to improve security and reliability.
+
+- Passwords are hashed using bcryptjs.
+- JWT-based authentication protects user-specific operations.
+- Role-based access control restricts administrative actions.
+- Environment variables are used for sensitive configuration.
+- Chat messages are validated and moderated.
+- Rate limiting helps prevent chat spam.
+- Delivery sequence numbers support missed-event recovery.
+- AI fallback responses help maintain functionality when external providers are unavailable.
+
+---
+
+## 9. Scalability Considerations
+
+The system is designed with the following scalability considerations:
+
+- WebSocket-based communication reduces the need for repeated polling.
+- Sequence-based replay helps clients recover after temporary disconnections.
+- MongoDB provides persistent storage for match and user data.
+- Optional Redis Pub/Sub supports event distribution across multiple backend instances.
+- AI operations are separated from the core live scoring path to reduce their impact on live updates.
+
+---
+
+## 10. Conclusion
+
+Krikbuzz Live combines real-time cricket updates, interactive fan engagement, persistent data storage, and AI-powered assistance in one platform.
+
+Its layered architecture separates frontend presentation, backend business logic, real-time communication, AI processing, and data storage.
+
+This design helps provide a responsive cricket experience while supporting reliable delivery updates, prediction scoring, fan interaction, and intelligent match assistance.
