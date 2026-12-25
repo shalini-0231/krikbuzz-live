@@ -3,39 +3,51 @@ const config = require('../config/env');
 const Ball = require('../models/Ball');
 
 class WsHub {
-  constructor() {
+  constructor({ instanceId } = {}) {
+    this.instanceId = instanceId || config.instanceId;
     this.wss = null;
     this.rooms = new Map(); // matchId -> Set<WebSocket>
     this.heartbeatTimer = null;
     this.redisPub = null;
     this.redisSub = null;
     this.redisEnabled = false;
+    this.pubSubChannel = 'krikbuzz:events';
+  }
+
+  async attachPubSub(pub, sub, channel = 'krikbuzz:events') {
+    this.redisPub = pub;
+    this.redisSub = sub;
+    this.pubSubChannel = channel;
+
+    await this.redisSub.subscribe(channel, (raw) => {
+      try {
+        const envelope = JSON.parse(raw);
+        if (envelope.origin === this.instanceId) return;
+        this.broadcastLocal(envelope.matchId, envelope.payload);
+      } catch (err) {
+        console.error('Redis message parse error:', err.message);
+      }
+    });
+
+    this.redisEnabled = true;
+    return true;
   }
 
   async initRedisIfConfigured() {
     if (!config.redisUrl) return false;
     try {
-      // Optional dependency for G1 multi-instance horizontal scaling
+      // G1 multi-instance horizontal scaling via Redis pub/sub
       const { createClient } = require('redis');
-      this.redisPub = createClient({ url: config.redisUrl });
-      this.redisSub = this.redisPub.duplicate();
+      const pub = createClient({ url: config.redisUrl });
+      const sub = pub.duplicate();
 
-      this.redisPub.on('error', (err) => console.error('Redis pub error:', err.message));
-      this.redisSub.on('error', (err) => console.error('Redis sub error:', err.message));
+      pub.on('error', (err) => console.error('Redis pub error:', err.message));
+      sub.on('error', (err) => console.error('Redis sub error:', err.message));
 
-      await Promise.all([this.redisPub.connect(), this.redisSub.connect()]);
-      await this.redisSub.subscribe('krikbuzz:events', (raw) => {
-        try {
-          const envelope = JSON.parse(raw);
-          if (envelope.origin === config.instanceId) return;
-          this.broadcastLocal(envelope.matchId, envelope.payload);
-        } catch (err) {
-          console.error('Redis message parse error:', err.message);
-        }
-      });
+      await Promise.all([pub.connect(), sub.connect()]);
+      await this.attachPubSub(pub, sub, 'krikbuzz:events');
 
-      this.redisEnabled = true;
-      console.log(`Redis pub/sub enabled (${config.instanceId})`);
+      console.log(`Redis pub/sub enabled (${this.instanceId})`);
       return true;
     } catch (err) {
       console.warn('Redis pub/sub unavailable, running single-instance mode:', err.message);
@@ -248,9 +260,9 @@ class WsHub {
     if (this.redisEnabled && this.redisPub) {
       this.redisPub
         .publish(
-          'krikbuzz:events',
+          this.pubSubChannel,
           JSON.stringify({
-            origin: config.instanceId,
+            origin: this.instanceId,
             matchId,
             payload,
           })
@@ -275,8 +287,12 @@ class WsHub {
       this.wss = null;
     }
     this.rooms.clear();
-    if (this.redisPub) await this.redisPub.quit().catch(() => {});
-    if (this.redisSub) await this.redisSub.quit().catch(() => {});
+    if (this.redisPub && typeof this.redisPub.quit === 'function') {
+      await this.redisPub.quit().catch(() => {});
+    }
+    if (this.redisSub && typeof this.redisSub.quit === 'function') {
+      await this.redisSub.quit().catch(() => {});
+    }
   }
 }
 

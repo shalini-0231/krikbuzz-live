@@ -287,3 +287,52 @@ test('6. Ask the match answers accurately from stored data and refuses unanswera
   assert.equal(weatherRes.data.refused, true);
 });
 
+test('7. G2: Innings summary with 3 highlights is broadcast over WS and persisted when innings ends', async () => {
+  // Currently at 1.2 overs in a 3-over innings (10 legal balls left to end innings 1)
+  const ws = new WebSocket(`${wsBaseUrl}/ws?matchId=demo`);
+  const summaryPromise = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('Timed out waiting for innings_summary WS event')), 5000);
+    ws.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString());
+      if (msg.type === 'innings_summary') {
+        clearTimeout(timer);
+        resolve(msg.summary);
+      }
+    });
+    ws.on('error', reject);
+  });
+
+  await new Promise((resolve) => ws.once('open', resolve));
+
+  // Bowl 10 legal balls (1 run each) to complete over 2 and over 3 (innings 1 ends)
+  for (let i = 0; i < 10; i += 1) {
+    const r = await jsonReq('/api/matches/demo/simulate', {
+      method: 'POST',
+      body: { outcome: '1' },
+      token: adminToken,
+    });
+    assert.equal(r.status, 201);
+  }
+
+  const wsSummary = await summaryPromise;
+  ws.close();
+
+  assert.equal(wsSummary.innings, 1);
+  assert.equal(wsSummary.battingTeam, 'IND');
+  assert.equal(wsSummary.runs, 25); // 15 + 10
+  assert.equal(wsSummary.wickets, 1);
+  assert.equal(wsSummary.overs, '3.0');
+  assert.equal(wsSummary.highlights.length, 3);
+  for (const line of wsSummary.highlights) {
+    assert.equal(typeof line, 'string');
+    assert.ok(line.length > 10);
+  }
+
+  // Persisted on GET /api/matches/demo
+  const matchRes = await jsonReq('/api/matches/demo');
+  assert.equal(matchRes.status, 200);
+  assert.equal(matchRes.data.match.status, 'innings_break');
+  assert.equal(matchRes.data.match.inningsSummaries.length, 1);
+  assert.equal(matchRes.data.match.inningsSummaries[0].highlights.length, 3);
+});
+

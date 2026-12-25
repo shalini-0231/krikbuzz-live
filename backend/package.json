@@ -4,7 +4,7 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-    "test": "node --test tests/cricket.test.js",
+    "test": "node --test tests/cricket.test.js tests/g1-pubsub.test.js",
     "test:contract": "node --test tests/contract.test.js",
     "test:load": "node tests/loadtest.js",
     "dev": "nodemon server.js",
@@ -20,6 +20,7 @@
     "express": "^5.3.0",
     "jsonwebtoken": "^9.0.3",
     "mongoose": "^9.13.6",
+    "redis": "^6.4.0",
     "socket.io": "^4.8.4",
     "ws": "^8.23.4"
   },
