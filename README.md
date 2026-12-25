@@ -2,6 +2,8 @@
 
 A real-time, mobile-first cricket match centre built with **React + Vite**, **Node.js + Express 5**, native **WebSockets (`ws`)**, and **MongoDB (Mongoose)** — with an always-live looping demo match, zero-gap reconnect replay, over predictions & live leaderboard, moderated fan chat, grounded AI commentary, and grounded "Ask the Match" Q&A (including voice input and offline PWA scorecard caching).
 
+> See [ARCHITECTURE.md](ARCHITECTURE.md) for system/sequence diagrams, MongoDB data model & indexes, design trade-offs, and the 100k-fan scaling plan.
+
 ## Architecture
 
 ```mermaid
@@ -60,14 +62,11 @@ Set **any one** of these in `backend/.env` (auto-detected):
 Without an API key, Krikbuzz Live uses its deterministic fact-grounded commentary, Q&A, innings summary, and policy moderation engine — zero invented stats and zero external failures.
 
 ### 4. Optional: Scale WebSocket Hub Across 2 Instances with Redis (G1)
+`redis` is already installed in `backend/package.json`. Start Redis and two backend instances pointing at the same MongoDB and Redis:
 ```powershell
-cd backend
-npm install redis
-```
-Start two backend instances pointing at the same MongoDB and Redis:
-```powershell
-$env:PORT=5000; $env:INSTANCE_ID="node-1"; $env:REDIS_URL="redis://127.0.0.1:6379"; $env:ENABLE_SIMULATOR="true"; npm start
-$env:PORT=5001; $env:INSTANCE_ID="node-2"; $env:REDIS_URL="redis://127.0.0.1:6379"; $env:ENABLE_SIMULATOR="false"; npm start
+docker run -d --name krikbuzz-redis -p 6379:6379 redis:7-alpine
+$env:PORT=5000; $env:INSTANCE_ID="node-1"; $env:REDIS_URL="redis://127.0.0.1:6379"; $env:ENABLE_SIMULATOR="true"; npm --prefix backend start
+$env:PORT=5001; $env:INSTANCE_ID="node-2"; $env:REDIS_URL="redis://127.0.0.1:6379"; $env:ENABLE_SIMULATOR="false"; npm --prefix backend start
 ```
 Both instances broadcast events to local clients immediately and publish/subscribe over channel `krikbuzz:events` (ignoring their own `origin` instance ID).
 
@@ -95,19 +94,54 @@ Both instances broadcast events to local clients immediately and publish/subscri
 
 ---
 
+## Feature Status
+
+| ID | Feature | Status | Notes |
+|---|---|---|---|
+| **M1** | Auth & roles (`fan` / `admin` enforced server-side) | ✅ Complete | `POST /api/auth/signup` forces `role: "fan"`; admin protects `/simulate` (`401`/`403`) |
+| **M2** | Sequenced live feed & accurate scorecard | ✅ Complete | Unique `{ matchId, seq }`, legal-ball-only overs, CRR/RRR/tables |
+| **M3** | Realtime fan-out (<1s) & reconnect replay | ✅ Complete | 50-client test max `22ms`; buffered replay-before-live + dedupe |
+| **M4** | Predictions, locking, scoring & leaderboard | ✅ Complete | `0-5`, `6-10`, `11+`; unique index (`409` dup/lock); `10`/`3`/`0` pts |
+| **M5** | Realtime fan chat, `5/10s` rate limit & moderation | ✅ Complete | HTTP `422` moderation blocks abuse; HTTP `429` rate limit |
+| **M6** | Non-blocking commentary & grounded "Ask the Match" | ✅ Complete | LLM-ready via env key; deterministic grounded fallback + numeric verifier |
+| **M7** | Mobile-first UX, states & accessibility | ✅ Complete | Responsive tabs/grid, skeletons, empty/error states, ARIA & keyboard nav |
+| **G1** | 2-instance WS hub scaling with Redis pub/sub | ✅ Coded & unit-tested | `redis` installed; verified via mock pub/sub (`g1-pubsub.test.js`); live Redis not run locally |
+| **G2** | AI innings summary (3 highlights) | ✅ Complete | Broadcast over WS & persisted; verified by contract test #7 |
+| **Bonus** | Wicket notifications | ✅ Implemented | Browser `Notification` API in-tab (not background VAPID Web Push) |
+| **Bonus** | Offline PWA scorecard | ✅ Implemented | `manifest.json`, `sw.js`, `localStorage` cache (`PROD` build) |
+| **Bonus** | Voice "Ask the Match" | ✅ Implemented | Web Speech API mic toggle (`SpeechRecognition` / `webkitSpeechRecognition`) |
+
+---
+
 ## Tests & Benchmarks
 
 Run from `backend/`:
 ```powershell
-npm test               # 8 unit tests (scorecard, overs, run rate, scoring, grounding, moderation)
-npm run test:contract  # 6 end-to-end API + WebSocket contract tests (uses isolated test DB)
+npm test               # 9 unit tests (8 cricket/AI + 1 G1 2-instance pub/sub test)
+npm run test:contract  # 7 end-to-end API + WebSocket contract tests (includes G2 innings summary)
 npm run test:load      # 50 concurrent WebSocket clients latency benchmark (< 1000ms SLA)
 ```
 
 Verified results on this machine:
-- Unit tests: **8/8 pass**
-- Contract tests: **6/6 pass**
+- Unit + G1 pub/sub tests: **9/9 pass**
+- Contract + G2 tests: **7/7 pass**
 - 50-client WS load test (250 total deliveries): `min=8ms  p50=12ms  p95=22ms  max=22ms` (**PASS**)
+- Frontend lint (`npm --prefix frontend run lint`): **0 warnings, 0 errors**
+
+---
+
+## AI Usage Log
+
+### Runtime AI inside Krikbuzz Live
+All runtime AI calls live in [`backend/src/services/aiService.js`](backend/src/services/aiService.js) (auto-detects `GEMINI_API_KEY`, `GROQ_API_KEY`, `OPENROUTER_API_KEY`, or `OPENAI_API_KEY`; falls back deterministically when no key is set):
+- **M6a Ball commentary (`generateBallCommentary`):** One-line commentary from single-ball JSON only; runs asynchronously after live ball broadcast so it never blocks the feed.
+- **M6b "Ask the Match" (`answerMatchQuestion`):** 3-layer guardrail (out-of-scope refusal regex → JSON-only MatchFacts prompt → numeric grounding verifier) with deterministic DB-backed fallback.
+- **M5 Chat moderation (`moderateChatMessage`):** Pattern/obfuscation/spam filter returning HTTP `422`, plus optional LLM moderation pass when configured.
+- **G2 Innings summary (`generateInningsSummary`):** 3 single-line highlights computed from stored innings stats when an innings ends.
+
+### AI-Assisted Development
+- **Tool used:** Antigravity (AI coding assistant) for scaffolding and implementing the backend API, WebSocket replay hub, AI service guardrails, React PWA UI, tests, and documentation.
+- **Human verification:** Environment setup, git repository management, secret handling (`backend/.env` gitignored), running/reviewing the live UI, and validating all test suites locally.
 
 ---
 
